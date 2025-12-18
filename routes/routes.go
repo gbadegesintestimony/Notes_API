@@ -9,18 +9,29 @@ import (
 
 func InitRoutes(r *gin.Engine) {
 	// Initialize your routes here
-	r.POST("/auth/register", handlers.Register)
-	r.POST("/auth/login", handlers.Login)
-
-	//api protected routes
-
 	api := r.Group("/api")
-	api.Use(middleware.AuthMiddleware())
 	{
-		api.POST("/notes", handlers.Createnote)
-		api.GET("/notes", handlers.Getnote)
-		api.GET("/notes/:id", handlers.Getnotes)
-		api.PUT("/notes/:id", handlers.Updatenote)
-		api.DELETE("/notes/:id", handlers.Deletenote)
+		auth := api.Group("/auth")
+		{
+			auth.POST("/register", handlers.Register)
+			auth.POST("/login", handlers.Login)
+			// auth.POST("/logout", handlers.Logout)
+			auth.POST("/forgot-password", handlers.ForgotPassword)
+			auth.POST("/reset-password", handlers.ResetPassword)
+		}
+
+		//api protected routes
+
+		protected := api.Group("/")
+		protected.Use(middleware.AuthMiddleware())
+		{
+			// User routes
+			protected.GET("/change-password", handlers.ChangePassword)
+			protected.POST("/notes", handlers.Createnote)
+			protected.GET("/notes", handlers.Getnote)
+			protected.GET("/notes/:id", handlers.Getnotes)
+			protected.PUT("/notes/:id", handlers.Updatenote)
+			protected.DELETE("/notes/:id", handlers.Deletenote)
+		}
 	}
 }

@@ -12,25 +12,15 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-type RegisterInput struct {
-	FirstName string `json:"first_name"`
-	LastName  string `json:"last_name"`
-	Name      string `json:"name"`
-	Email     string `json:"email" binding:"required,email"`
-	Password  string `json:"password" binding:"required,min=6"`
-}
-
-type LoginInput struct {
-	Email    string `json:"email" binding:"required,email"`
-	Password string `json:"password" binding:"required"`
-}
-
-type ChangePasswordRequest struct {
-	CurrentPassword string `json:"current_password" binding:"required"`
-	NewPassword     string `json:"new_password" binding:"required,min=6"`
-}
-
 func Register(c *gin.Context) {
+
+	type RegisterInput struct {
+		FirstName string `json:"first_name"`
+		LastName  string `json:"last_name"`
+		Name      string `json:"name"`
+		Email     string `json:"email" binding:"required,email"`
+		Password  string `json:"password" binding:"required,min=6"`
+	}
 	var input RegisterInput
 	if err := c.BindJSON(&input); err != nil {
 		return
@@ -96,6 +86,11 @@ func Register(c *gin.Context) {
 }
 
 func Login(c *gin.Context) {
+
+	type LoginInput struct {
+		Email    string `json:"email" binding:"required,email"`
+		Password string `json:"password" binding:"required"`
+	}
 	var input LoginInput
 	if err := c.BindJSON(&input); err != nil {
 		return
@@ -130,6 +125,12 @@ func Login(c *gin.Context) {
 }
 
 func ChangePassword(c *gin.Context) {
+
+	type ChangePasswordRequest struct {
+		CurrentPassword string `json:"current_password" binding:"required"`
+		NewPassword     string `json:"new_password" binding:"required,min=6"`
+	}
+
 	var input ChangePasswordRequest
 	if err := c.BindJSON(&input); err != nil {
 		// c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})s
@@ -177,63 +178,89 @@ func ChangePassword(c *gin.Context) {
 }
 
 func ForgotPassword(c *gin.Context) {
-	var body struct {
+	type body struct {
 		Email string `json:"email" binding:"required,email"`
 	}
-	if err := c.BindJSON(&body); err != nil {
+	var req body
+	if err := c.BindJSON(&req); err != nil {
 		return
 	}
 
 	var user models.User
-	if err := database.DB.Where("email = ?", body.Email).First(&user).Error; err != nil {
+	if err := database.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
 		// To prevent email enumeration, respond with success even if user not found
-		c.JSON(http.StatusOK, gin.H{"message": "if the email exists, a reset link has been sent"})
+		c.JSON(http.StatusOK, gin.H{"message": "OTP has been sent to your email"})
 		return
 	}
 
-	resetToken := utils.GenerateRandomToken(32)
-	expiration := time.Now().Add(1 * time.Hour)
-
-	user.ResetToken = resetToken
-	user.ResetExpiry = expiration
+	otp, err := utils.GenerateOTP()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate OTP"})
+		return
+	}
+	user.ResetOTP = otp
+	user.ResetExpiry = time.Now().Add(15 * time.Minute)
 	database.DB.Save(&user)
 
+	go utils.SendResetEmail(user.Email, "Password Reset OTP:",
+		"Your OTP for password reset is:"+otp+"\nIt is valid for 10 minutes.")
+
 	c.JSON(http.StatusOK, gin.H{
-		"message":     " Password reset link has been sent",
-		"reset_token": resetToken,
-		"expires_at":  expiration.Format(time.RFC3339),
-	})
+		"message": "OTP has been sent to your email"})
+}
+
+func VerifyOTP(c *gin.Context) {
+	type body struct {
+		Email string `json:"email" binding:"required,email"`
+		OTP   string `json:"otp" binding:"required"`
+	}
+	var req body
+	if err := c.BindJSON(&req); err != nil {
+		return
+	}
+	var user models.User
+	if err := database.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid email or OTP"})
+		return
+	}
+	if user.ResetOTP != req.OTP || time.Now().After(user.ResetExpiry) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OTP"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "OTP verified successfully"})
 }
 
 func ResetPassword(c *gin.Context) {
-	var input struct {
-		Token       string `json:"token"`
-		NewPassword string `json:"new_password"`
+	type input struct {
+		Email           string `json:"email" binding:"required,email"`
+		OTP             string `json:"otp" binding:"required"`
+		NewPassword     string `json:"new_password"`
+		ConfirmPassword string `json:"confirm_password"`
 	}
-	if err := c.BindJSON(&input); err != nil {
+
+	var req input
+	if err := c.BindJSON(&req); err != nil {
 		return
 	}
 
+	if req.NewPassword != req.ConfirmPassword {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "passwords do not match"})
+		return
+	}
 	var user models.User
-	if err := database.DB.Where("reset_token = ?", input.Token).First(&user).Error; err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired reset token"})
+	if err := database.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid email or OTP"})
+		return
+	}
+	if user.ResetOTP != req.OTP || time.Now().After(user.ResetExpiry) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OTP"})
 		return
 	}
 
-	if time.Now().After(user.ResetExpiry) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "reset token has expired"})
-		return
-	}
-
-	newHashed, err := bcrypt.GenerateFromPassword([]byte(input.NewPassword), bcrypt.DefaultCost)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash new password"})
-		return
-	}
-
+	newHashed, _ := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	user.Password = string(newHashed)
-	user.ResetToken = ""
+	user.ResetOTP = ""
+	user.ResetExpiry = time.Time{}
 	database.DB.Save(&user)
 
-	c.JSON(http.StatusOK, gin.H{"message": "password has been reset"})
 }
